@@ -18,6 +18,7 @@ sed -n '/^nonisolated enum PosterArtwork {/,/^}/p' "$repo_root/Up Next/UI/Cached
 xcrun swiftc -parse-as-library -swift-version 5 -default-isolation MainActor \
     -enable-upcoming-feature NonisolatedNonsendingByDefault \
     "$repo_root/ci_scripts/performance_checks.swift" \
+    "$repo_root/Up Next/Services/ForegroundWork.swift" \
     "$repo_root/Up Next/ViewModels/DiscoverViewModel.swift" \
     "$checks_dir/RequestDeduplicator.swift" -o "$checks_dir/checks"
 "$checks_dir/checks"

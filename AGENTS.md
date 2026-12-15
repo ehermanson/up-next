@@ -20,7 +20,7 @@ Rules and map for working in this repo. Rationale for *why* code is shaped the w
 
 ## Architecture
 
-MVVM. Three `@Observable` view models own logic; views are thin. `TMDBService` and `PersistenceController` (`@MainActor @Observable`) are singletons; the latter owns the container, both stores, bootstrap (role detection, share acceptance, seeding) and remote-change tracking. No DI: `MediaLibraryViewModel` / `CustomListViewModel` are `@State` in `ContentView` and passed down; `DiscoverViewModel` is owned by `DiscoverView`; the context is `.environment(\.managedObjectContext, …)`. View models call `reloadFromStore()` when `PersistenceController.remoteChangeCount` changes.
+MVVM. Three `@Observable` view models own logic; views are thin. `TMDBService` and `PersistenceController` (`@MainActor @Observable`) are singletons; the latter owns the container, both stores, bootstrap (role detection, share acceptance, seeding) and remote-change tracking. No DI: `MediaLibraryViewModel` / `CustomListViewModel` are `@State` in `ContentView` and passed down; `DiscoverViewModel` is owned by `DiscoverView`; the context is `.environment(\.managedObjectContext, …)`. View models call `reloadFromStore()` when their counter in `PersistenceController.remoteRevisions` changes.
 
 | Tab | View | ViewModel |
 |-----|------|-----------|
@@ -57,6 +57,7 @@ Up Next/
 │   └── Settings/    SettingsView (root), ActivityView (shared activity log), ProviderSettingsView (+ RegionPickerView), SharingSettingsView, LegacyImportView, SyncActivityView (About → iCloud Sync, unlocked by long-pressing the version: log, Check, Repair, Reset, Copy Core Data Log)
 ├── Services/
 │   ├── PersistenceController.swift  Container, role rule, remote-change history, sharing API, store-load failure, history pruning
+│   ├── ForegroundWork.swift        Watchlist scroll tracking and remote reload routing
 │   ├── RemoteActivityNotifier.swift Imported ActivityEvents from the other account → toast / local notification
 │   ├── CloudKitNames.swift          Participant display names / initials — the one place names are formatted
 │   ├── ProviderSettings.swift       Selected services (mirror of the group), region override, device-local flags, StorageKey
@@ -106,7 +107,7 @@ Things you can't derive from reading one file. Each points at the code that expl
 - Streaming services are household-wide: `WatchListGroup.selectedProviderIDsRaw` is the truth, `ProviderSettings.selectedProviderIDs` is a mirror (echo-guarded both ways; UserDefaults is only a startup cache). Region, Discover toggle, onboarding and pitch flags stay device-local.
 - Share links: `receiveShareInvitation` has three outcomes (owner-already-sharing → "Stop Sharing First"; participant re-tapping own share → silent accept; else park in `pendingShareInvitation` for the Join alert). **The Join alert's `isPresented` setter must stay a no-op** — SwiftUI writes `false` before the button action runs.
 - Accepting purges the whole private store (and that purge syncs to the account). Owner stopping deletes only the `CKShare`; participant leaving purges the shared zone and re-bootstraps as owner.
-- Remote changes: persistent history diffing per store, transactions authored `"app"` are skipped, `remoteChangeCount` bumps. Mid-join the flag flips and `group` drops *before* the count bumps so view models see "joining, no group" in one pass; adds made then are queued (`pendingAdds`).
+- Remote changes: persistent history diffing per store, transactions authored `"app"` are skipped, `remoteChangeCount` bumps. Union affected views across the debounce window. Activity alone refreshes neither list, shared media and household changes refresh both. Mid-join the flag flips and `group` drops *before* the count bumps so view models see "joining, no group" in one pass; adds made then are queued (`pendingAdds`).
 - **Never call `existingShare()` from a `body`** — read `liveShare` / `isSharingLive` / `isCloudAccountAvailable`; `refreshLiveShare()` only on `scenePhase == .active`. **An accepted invitation never reaches the local mirror on its own** — the share record changes but no managed object does, so no history transaction fires; `refreshLiveShareFromServer()` (one record fetch + `persistUpdatedShare`) runs from the Sharing screen's `refresh()` and `ContentView`'s scene-active hook. The Sharing screen lists every participant (name or role fallback, You, Owner / Joined / Invited) and adds a What's Shared card and an Activity link under the live-share cards.
 - **Sync tooling** (Settings → About → iCloud Sync, `SyncActivityView`; all owner-only except the log/check). Hidden in every build until unlocked per device by a long press on the version string (`StorageKey.showsSyncTools`); until then the row is status only. Read the doc comments on each method for the *why* — several encode a real outage.
   - Status: `lastSyncEvents` / `isSyncing` / `lastSyncError` / `syncStatusSummary` from `eventChangedNotification`; a persisted log (`syncActivity`, 40 entries) because a transient failure is overwritten by the next success. `describeSyncError` expands partial errors per item.

@@ -52,7 +52,7 @@ final class CustomListViewModel {
     }
 
     /// Re-fetches `customLists` from the store — called by `ContentView` when
-    /// `PersistenceController.remoteChangeCount` changes (a remote peer's edit landed), and when a
+    /// `PersistenceController.remoteRevisions.collections` changes (a remote peer's edit landed), and when a
     /// share is joined or left, which purges a whole store out from under these objects.
     func reloadFromStore() {
         guard let persistence else { return }

@@ -160,7 +160,43 @@ actor Counter {
         precondition(retained == Data([2]) && evicted == Data([6]))
     }
 
+    static func checkForegroundWork() async throws {
+        var revisions = RemoteRevisions()
+        revisions.advance(.affected(by: "ActivityEvent"))
+        precondition(revisions.total == 1 && revisions.watchlist == 0 && revisions.collections == 0)
+        revisions.advance(.affected(by: "CustomListItem"))
+        precondition(revisions.collections == 1 && revisions.watchlist == 0)
+        revisions.advance(.affected(by: "ListItem"))
+        precondition(revisions.collections == 1 && revisions.watchlist == 1)
+        let burst = RemoteReload.affected(by: "MediaList").union(.affected(by: "CustomList"))
+        precondition(burst == .all)
+        for entity in ["Network", "Movie", "TVShow", "WatchListGroup", "Unknown", nil] {
+            precondition(RemoteReload.affected(by: entity) == .all)
+        }
+        revisions.advance()
+        revisions.advance([])
+        precondition(revisions.collections == 2 && revisions.watchlist == 2 && revisions.total == 5)
+
+        let scroll = WatchlistScrolling()
+        let first = UUID(), second = UUID()
+        scroll.setScrolling(true, for: first)
+        scroll.setScrolling(true, for: second)
+        var resumed = false
+        let work = Task { await scroll.waitForIdle(); resumed = true }
+        scroll.setScrolling(false, for: first)
+        try await Task.sleep(for: .milliseconds(120))
+        precondition(!resumed, "a different tab is still scrolling")
+        let cancelled = Task { await scroll.waitForIdle() }
+        cancelled.cancel()
+        await cancelled.value
+        precondition(!resumed)
+        scroll.setScrolling(false, for: second)
+        await work.value
+        precondition(resumed)
+    }
+
     static func main() async throws {
+        try await checkForegroundWork()
         checkPosterSizes()
         try await checkCapacity()
         let service = TMDBService.shared
@@ -258,6 +294,6 @@ actor Counter {
         _ = try await flight.value
         let joinedRequests = await counter.value
         precondition(joinedRequests == 6, "bypass must reuse the canceled caller's shared download")
-        FileHandle.standardOutput.write(Data("PASS: poster sizing, response eviction, Discover cancellation, warm-tab reuse, refresh retention, page cap, page deduplication, failure retry, stale-filter rejection, per-type search errors; response coalescing, scoped invalidation, exact-URL bypass and reuse of canceled callers' downloads.\n".utf8))
+        FileHandle.standardOutput.write(Data("PASS: remote reload routing, scroll deferral, poster sizing, response eviction, Discover cancellation, warm-tab reuse, refresh retention, page cap, page deduplication, failure retry, stale-filter rejection, per-type search errors; response coalescing, scoped invalidation, exact-URL bypass and reuse of canceled callers' downloads.\n".utf8))
     }
 }

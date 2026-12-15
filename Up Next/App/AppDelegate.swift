@@ -1,4 +1,5 @@
 import CloudKit
+import OSLog
 import UIKit
 
 /// App delegate whose only job is to hand scene configuration to `SceneDelegate`, so
@@ -61,6 +62,39 @@ enum LightModeControlAppearance {
 /// `windowScene(_:userDidAcceptCloudKitShareWith:)`; a link that *launches* the app arrives in
 /// the scene's connection options instead, and would be silently dropped without the first method.
 final class SceneDelegate: NSObject, UIWindowSceneDelegate {
+    private var responsivenessTask: Task<Void, Never>?
+    private var firstActivation = true
+
+    // Sample only the first seconds of interaction. A suspended scene would otherwise
+    // look like a long hang. Log timings locally, without titles or account information.
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        let start = ContinuousClock.now
+        let first = firstActivation
+        firstActivation = false
+        responsivenessTask?.cancel()
+        responsivenessTask = Task { @MainActor in
+            var worst = Duration.zero
+            var offset = Duration.zero
+            var due = start.advanced(by: .milliseconds(50))
+            while due <= start.advanced(by: .seconds(5)) {
+                do { try await Task.sleep(until: due, clock: .continuous) } catch { return }
+                guard !Task.isCancelled else { return }
+                let now = ContinuousClock.now
+                let delay = due.duration(to: now)
+                if delay > worst {
+                    worst = delay
+                    offset = start.duration(to: due)
+                }
+                due = now.advanced(by: .milliseconds(50))
+            }
+            AppLog.app.notice("Foreground: first activation \(first), worst main task delay \(worst.description, privacy: .public) at \(offset.description, privacy: .public)")
+        }
+    }
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        responsivenessTask?.cancel()
+    }
+
     func scene(
         _ scene: UIScene,
         willConnectTo session: UISceneSession,

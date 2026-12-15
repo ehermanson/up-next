@@ -64,9 +64,8 @@ final class PersistenceController {
 
     private(set) var role: Role = .owner
     private(set) var group: WatchListGroup!
-    // `fileprivate(set)` rather than `private(set)` so `RemoteChangeObserver` (a separate type
-    // declared lower in this file) can bump it directly after a debounced merge.
-    fileprivate(set) var remoteChangeCount = 0
+    fileprivate(set) var remoteRevisions = RemoteRevisions()
+    var remoteChangeCount: Int { remoteRevisions.total }
 
     private var remoteChangeObserver: RemoteChangeObserver?
 
@@ -635,7 +634,7 @@ final class PersistenceController {
         cancelInitialImportWait()
         try? applyRoleRule()
         refreshLiveShare()
-        remoteChangeCount += 1
+        remoteRevisions.advance()
     }
 
     func list(named name: String) -> MediaList? {
@@ -757,8 +756,26 @@ final class PersistenceController {
     private(set) var liveShare: CKShare?
 
     func refreshLiveShare() {
-        liveShare = existingShare()
+        publishShare(existingShare())
     }
+
+    // A fresh CKShare object for the same server version would redraw every view
+    // observing the share. An unsaved record has no tag and must always be checked.
+    private func publishShare(_ share: CKShare?) {
+        if let share, let tag = share.recordChangeTag,
+           share.recordID == liveShare?.recordID, tag == liveShare?.recordChangeTag { return }
+        if share != nil || liveShare != nil { liveShare = share }
+    }
+
+    fileprivate func refreshImportedShare() async {
+        guard let root = group else { publishShare(nil); return }
+        let previous = liveShare
+        let local = await localShare(for: root.objectID)
+        guard group === root, liveShare === previous else { return }
+        publishShare(local)
+    }
+
+    @ObservationIgnored private var refreshingShareRoots: Set<ObjectIdentifier> = []
 
     /// The local mirror of the share only changes when *records* import, and a participant
     /// accepting the invitation changes the share record alone — no managed object, no history
@@ -767,14 +784,26 @@ final class PersistenceController {
     /// for display and writes it back into the mirror. Cheap (one record); safe to call on appear.
     func refreshLiveShareFromServer() async {
         guard isCloudKitEnabled, let root = group else { return }
+        // The sharing screen and the window can become active together.
+        let key = ObjectIdentifier(root)
+        guard refreshingShareRoots.insert(key).inserted else { return }
+        defer { refreshingShareRoots.remove(key) }
+        await WatchlistScrolling.shared.waitForIdle()
+        guard !Task.isCancelled, group === root else { return }
+        let previous = liveShare
         let local = await localShare(for: root.objectID)
-        guard group === root else { return }
-        liveShare = local
+        guard group === root, liveShare === previous else { return }
+        publishShare(local)
         guard let local else { return }
         let database = role == .participant ? Self.ckContainer.sharedCloudDatabase : Self.ckContainer.privateCloudDatabase
         guard let fetched = try? await database.record(for: local.recordID) as? CKShare,
               group === root, liveShare?.recordID == local.recordID else { return }
-        liveShare = fetched
+        // Compare with the persisted version, so a previous failed write still retries.
+        if let tag = local.recordChangeTag, tag == fetched.recordChangeTag { return }
+        await WatchlistScrolling.shared.waitForIdle()
+        guard !Task.isCancelled, group === root, liveShare?.recordID == local.recordID,
+              liveShare?.recordChangeTag == local.recordChangeTag else { return }
+        publishShare(fetched)
         let store: NSPersistentStore = role == .participant ? sharedStore : privateStore
         do {
             try await container.persistUpdatedShare(fetched, in: store)
@@ -1500,7 +1529,7 @@ final class PersistenceController {
 
         try applyRoleRule()
         refreshLiveShare()
-        remoteChangeCount += 1
+        remoteRevisions.advance()
         // Sharing is live from here on — the partner's edits are worth a ping.
         RemoteActivityNotifier.requestPermissionIfNeeded()
     }
@@ -1561,7 +1590,7 @@ final class PersistenceController {
         isJoiningSharedLibrary = false
         group = nil
         try bootstrap()
-        remoteChangeCount += 1
+        remoteRevisions.advance()
     }
 
     // MARK: - Sync repair
@@ -1649,7 +1678,7 @@ final class PersistenceController {
 
         try applyRoleRule()
         refreshLiveShare()
-        remoteChangeCount += 1
+        remoteRevisions.advance()
         appendSyncActivity(
             kind: "repair",
             startDate: started,
@@ -1830,7 +1859,7 @@ final class PersistenceController {
         save()
         // Media rows nothing points at anymore (imports can leave spares behind too).
         let sweptMedia = sweepUnreferencedMedia()
-        remoteChangeCount += 1
+        remoteRevisions.advance()
         let summary = "Merged \(mergedRoots) extra root(s) and \(mergedLists) duplicate lists; removed \(removedItems) duplicate entries; merged \(mergedCollections) duplicate collections; swept \(sweptMedia) unreferenced media rows; dropped \(droppedEmpty) entries with no title."
         appendSyncActivity(kind: "dedupe", startDate: .now, errorText: summary)
         AppLog.persistence.notice("dedupe: \(summary, privacy: .public)")
@@ -2082,12 +2111,18 @@ private final class RemoteChangeObserver {
     }
 
     private func mergeRemoteChanges() async {
+        let previousRoot = persistence.group
+        var affected: RemoteReload = []
+        var canWait = true
         var foreignTransactions: [NSPersistentHistoryTransaction] = []
 
         for store in [persistence.privateStore, persistence.sharedStore] {
             guard let store else { continue }
             do {
-                foreignTransactions += try await processHistory(for: store)
+                let batch = try await processHistory(for: store)
+                foreignTransactions += batch.transactions
+                affected.formUnion(batch.affected)
+                canWait = canWait && batch.canWait
             } catch {
                 AppLog.sync.error("failed to process history for \(store.identifier, privacy: .public): \(error)")
             }
@@ -2098,21 +2133,36 @@ private final class RemoteChangeObserver {
         // (a join in progress suppresses the bulk import), then let the role rule catch up.
         RemoteActivityNotifier.announce(foreignTransactions, persistence: persistence)
         persistence.refreshRoleAfterRemoteChange()
-        persistence.refreshLiveShare()
+        let rootChanged = persistence.group !== previousRoot
+        if rootChanged { affected = .all }
+        Task { await persistence.refreshImportedShare() }
         // After the role rule, so a reseeded root is the one read: this is how a partner's
         // streaming-service change reaches this device.
         if let group = persistence.group, group.managedObjectContext != nil, !group.isDeleted {
             ProviderSettings.shared.adoptSelection(from: group)
         }
-        scheduleRemoteChangeBump()
+        // Deletions and household switches must not leave invalid rows on screen
+        // for an extra scroll interval. Keep their normal debounce.
+        scheduleRemoteChangeBump(affected, canWait: canWait && !rootChanged)
     }
 
-    private func scheduleRemoteChangeBump() {
+    private var pendingReload: RemoteReload = []
+    private var canWaitForScroll = true
+
+    private func scheduleRemoteChangeBump(_ affected: RemoteReload, canWait: Bool) {
+        pendingReload.formUnion(affected)
+        canWaitForScroll = canWaitForScroll && canWait
         debounceTask?.cancel()
         debounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 500_000_000)
-            guard !Task.isCancelled else { return }
-            self?.persistence.remoteChangeCount += 1
+            guard !Task.isCancelled, let self else { return }
+            if self.canWaitForScroll && !self.pendingReload.isEmpty {
+                await WatchlistScrolling.shared.waitForIdle()
+                guard !Task.isCancelled else { return }
+            }
+            self.persistence.remoteRevisions.advance(self.pendingReload)
+            self.pendingReload = []
+            self.canWaitForScroll = true
         }
     }
 
@@ -2134,16 +2184,35 @@ private final class RemoteChangeObserver {
     /// (non-"app") transactions into the view context, and advances the stored token to the most
     /// recent transaction regardless of author. Returns the foreign transactions, with their
     /// changes, so they can be announced.
-    private func processHistory(for store: NSPersistentStore) async throws -> [NSPersistentHistoryTransaction] {
+    private func processHistory(for store: NSPersistentStore) async throws -> (
+        transactions: [NSPersistentHistoryTransaction], affected: RemoteReload, canWait: Bool
+    ) {
         let lastToken = loadToken(for: store)
         let author = PersistenceController.transactionAuthor
-        let (latest, foreignTransactions) = try await persistence.container.performBackgroundTask { context in
+        let (latest, foreignTransactions, affected, canWait) = try await persistence.container.performBackgroundTask { context in
             let request = NSPersistentHistoryChangeRequest.fetchHistory(after: lastToken)
             request.affectedStores = [store]
             request.resultType = .transactionsAndChanges
             let result = try context.execute(request) as? NSPersistentHistoryResult
             let transactions = result?.result as? [NSPersistentHistoryTransaction] ?? []
-            return (transactions.last?.token, transactions.filter { $0.author != author })
+            let foreign = transactions.filter { $0.author != author }
+            var affected: RemoteReload = []
+            var canWait = true
+            history: for transaction in foreign {
+                guard let changes = transaction.changes, !changes.isEmpty else {
+                    affected = .all
+                    canWait = false
+                    break
+                }
+                for change in changes {
+                    if change.changeType == .delete { canWait = false }
+                    if affected != .all {
+                        affected.formUnion(.affected(by: change.changedObjectID.entity.name))
+                    }
+                    if affected == .all && !canWait { break history }
+                }
+            }
+            return (transactions.last?.token, foreign, affected, canWait)
         }
         let context = persistence.viewContext
         for transaction in foreignTransactions {
@@ -2157,7 +2226,7 @@ private final class RemoteChangeObserver {
             pruneHistory(for: store)
         }
 
-        return foreignTransactions
+        return (foreignTransactions, affected, canWait)
     }
 
     /// Drops transaction history this device has long since merged. Core Data never prunes it on

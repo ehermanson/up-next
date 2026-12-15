@@ -82,7 +82,7 @@ final class MediaLibraryViewModel {
         guard persistence.group != nil else {
             // Joining a shared library: the share hasn't landed yet, so there are no lists to
             // read. `ContentView` shows a placeholder; `reloadFromStore()` picks this back up once
-            // `persistence.remoteChangeCount` bumps and `group` is set.
+            // `persistence.remoteRevisions.watchlist` bumps and `group` is set.
             return
         }
 
@@ -104,6 +104,8 @@ final class MediaLibraryViewModel {
             // Give the first frame and visible artwork a head start on the whole-library pass.
             // A pull or a household switch can supersede it even during this grace period.
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            await WatchlistScrolling.shared.waitForIdle()
+            guard !Task.isCancelled else { return }
             // Don't stamp the refresh when every fetch failed (e.g. an offline launch),
             // otherwise stale air dates are locked in for the whole refresh interval.
             if await refreshAllItems() {
@@ -130,7 +132,7 @@ final class MediaLibraryViewModel {
     }
 
     /// Re-fetches both lists from the active store and re-syncs derived state. Called by
-    /// `ContentView` whenever `persistence.remoteChangeCount` changes — a remote edit from another
+    /// `ContentView` whenever `persistence.remoteRevisions.watchlist` changes — a remote edit from another
     /// peer, or (when `group` was nil at `configure` time) the shared library finally landing.
     /// Any item mid-undo (`pendingDeletion`) is kept out of the visible arrays so a remote change
     /// can never resurrect something the user just swiped away. Also the single hook for the
@@ -588,6 +590,7 @@ final class MediaLibraryViewModel {
 
             // Apply updates on main actor (no isolation crossing). Match by TMDB id rather than
             // index — a delete, undo or add during the refresh shifts indices.
+            if !bypassCache { await WatchlistScrolling.shared.waitForIdle() }
             for (id, inLibrary, detail) in results {
                 guard !Task.isCancelled else { return false }
                 guard let detail else { continue }
@@ -630,6 +633,7 @@ final class MediaLibraryViewModel {
                 return out
             }
 
+            if !bypassCache { await WatchlistScrolling.shared.waitForIdle() }
             for (id, inLibrary, detail) in results {
                 guard !Task.isCancelled else { return false }
                 guard let detail else { continue }

@@ -288,6 +288,7 @@ struct MediaListView: View {
                 .onDelete(perform: deleteWatched)
             }
         }
+        .modifier(WatchlistScrollObserver())
         .refreshable {
             await onRefresh?()
         }
@@ -374,6 +375,7 @@ struct MediaListView: View {
                 }
             }
         }
+        .modifier(WatchlistScrollObserver())
         .refreshable {
             await onRefresh?()
         }
@@ -961,4 +963,16 @@ struct MediaListRow: View {
         onSearchTapped: nil
     )
     .environment(ToastState())
+}
+
+private struct WatchlistScrollObserver: ViewModifier {
+    @State private var token = UUID()
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollPhaseChange { _, phase in
+                WatchlistScrolling.shared.setScrolling(phase != .idle, for: token)
+            }
+            .onDisappear { WatchlistScrolling.shared.setScrolling(false, for: token) }
+    }
 }

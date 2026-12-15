@@ -132,9 +132,9 @@ struct ContentView: View {
                 Task { await persistence.refreshLiveShareFromServer() }
             }
         }
-        .onChange(of: persistence.remoteChangeCount) {
-            viewModel.reloadFromStore()
-            customListViewModel.reloadFromStore()
+        .onChange(of: persistence.remoteRevisions) { old, new in
+            if old.watchlist != new.watchlist { viewModel.reloadFromStore() }
+            if old.collections != new.collections { customListViewModel.reloadFromStore() }
             // The root (and with it the household's services) may have only just arrived.
             presentOnboardingIfNeeded()
         }
