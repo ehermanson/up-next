@@ -11,7 +11,22 @@ final class CustomListViewModel {
     /// `containsItem(mediaID:mediaType:in:)`, which read this — a child `CustomListItem` changing its
     /// `watchedAt` doesn't republish the parent `CustomList`, so without it a toggled row would
     /// update its badge but never move between the Unwatched / Watched sections.
-    private(set) var changeToken = 0
+    private(set) var changeToken = 0 {
+        didSet { membership.removeAll() }
+    }
+
+    // Search and suggestion cards ask the same question for every result. Keep only
+    // value keys, and invalidate on the same edits, undo and imports that redraw the rows.
+    @ObservationIgnored private var membership: [ObjectIdentifier: Set<String>] = [:]
+
+    func mediaKeys(in list: CustomList) -> Set<String> {
+        _ = changeToken
+        let id = ObjectIdentifier(list)
+        if let keys = membership[id] { return keys }
+        let keys = Set(visibleItems(in: list).compactMap(\.mediaKey))
+        membership[id] = keys
+        return keys
+    }
 
     private var persistence: PersistenceController?
 
@@ -241,7 +256,7 @@ final class CustomListViewModel {
     }
 
     func containsItem(mediaID: String, mediaType: MediaType, in list: CustomList) -> Bool {
-        item(mediaID: mediaID, mediaType: mediaType, in: list) != nil
+        mediaKeys(in: list).contains(MediaIDKey.make(mediaType, mediaID))
     }
 
     // MARK: - Watched state

@@ -240,7 +240,7 @@ struct SearchResultRow: View {
 
     private var rowContent: some View {
         HStack(spacing: 12) {
-            CachedAsyncImage(url: imageURL) { phase in
+            CachedAsyncImage(url: imageURL, posterWidth: 60) { phase in
                 switch phase {
                 case .success(let image):
                     image

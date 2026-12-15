@@ -1032,6 +1032,7 @@ final class TMDBService {
 private actor RequestDeduplicator {
     private var inFlight: [URL: Task<Data, any Error>] = [:]
     private var cache: [URL: CachedResponse] = [:]
+    private var insertionOrder: [URL] = []
 
     private struct CachedResponse {
         let data: Data
@@ -1066,15 +1067,20 @@ private actor RequestDeduplicator {
         return data
     }
 
-    /// Inserts a fresh response, first dropping anything past its TTL, then evicting the oldest
-    /// entry if the cache is still at capacity.
+    /// All responses share one TTL, so only the oldest end can expire. Keep the
+    /// small queue in sync on refresh, too, so a renewed URL moves to the back.
     private func store(_ data: Data, for url: URL) {
         let now = Date.now
-        cache = cache.filter { now.timeIntervalSince($0.value.insertedAt) < ttl }
-        if cache.count >= maxEntries, let oldest = cache.min(by: { $0.value.insertedAt < $1.value.insertedAt })?.key {
-            cache.removeValue(forKey: oldest)
+        if cache[url] != nil {
+            insertionOrder.removeAll { $0 == url }
+        }
+        while let first = insertionOrder.first, let entry = cache[first],
+              insertionOrder.count >= maxEntries || now.timeIntervalSince(entry.insertedAt) >= ttl {
+            cache.removeValue(forKey: first)
+            insertionOrder.removeFirst()
         }
         cache[url] = CachedResponse(data: data, insertedAt: now)
+        insertionOrder.append(url)
     }
 
     /// Drops cached entries whose URL path starts with any of the given prefixes. Prefixes are
@@ -1082,9 +1088,11 @@ private actor RequestDeduplicator {
     /// In-flight requests are left alone — they're already fresh.
     func invalidateCache(pathPrefixes: [String]) {
         guard !pathPrefixes.isEmpty else { return }
-        cache = cache.filter { url, _ in
+        insertionOrder.removeAll { url in
             let path = url.path(percentEncoded: false)
-            return !pathPrefixes.contains { path.hasPrefix($0) }
+            guard pathPrefixes.contains(where: { path.hasPrefix($0) }) else { return false }
+            cache.removeValue(forKey: url)
+            return true
         }
     }
 }

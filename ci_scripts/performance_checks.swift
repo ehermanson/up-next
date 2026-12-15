@@ -130,7 +130,39 @@ actor Counter {
     func fetch() async throws -> Data { value += 1; try await Task.sleep(for: .milliseconds(30)); return Data([42]) }
 }
 @main struct Checks {
+    static func checkPosterSizes() {
+        let base = "https://image.tmdb.org/t/p/"
+        let source = URL(string: base + "w500/test%20poster.jpg?x=1")!
+        for (points, scale, width) in [(28, 3, 92), (60, 2, 154), (60, 3, 185), (72, 3, 342),
+                                       (140, 2, 342), (140, 3, 500), (300, 3, 500), (0, 2, 500)] {
+            let url = PosterArtwork.url(source, pixels: CGFloat(points * scale))
+            precondition(url.absoluteString == base + "w\(width)/test%20poster.jpg?x=1")
+        }
+        for text in [base + "w780/header.jpg", base + "w92/logo.png", "https://example.org/t/p/w500/test.jpg"] {
+            let url = URL(string: text)!
+            precondition(PosterArtwork.url(url, pixels: 180) == url)
+        }
+    }
+
+    static func checkCapacity() async throws {
+        let cache = RequestDeduplicator()
+        func url(_ i: Int) -> URL { URL(string: "https://example.org/3/movie/\(i)")! }
+        for i in 0..<300 {
+            _ = try await cache.deduplicated(for: url(i)) { Data([1]) }
+        }
+        // A forced replacement at capacity must renew its age without evicting a second URL.
+        _ = try await cache.deduplicated(for: url(0), bypassCache: true) { Data([2]) }
+        let before = try await cache.deduplicated(for: url(1)) { Data([3]) }
+        precondition(before == Data([1]))
+        _ = try await cache.deduplicated(for: url(300)) { Data([4]) }
+        let retained = try await cache.deduplicated(for: url(0)) { Data([5]) }
+        let evicted = try await cache.deduplicated(for: url(1)) { Data([6]) }
+        precondition(retained == Data([2]) && evicted == Data([6]))
+    }
+
     static func main() async throws {
+        checkPosterSizes()
+        try await checkCapacity()
         let service = TMDBService.shared
         let model = DiscoverViewModel()
         let initial = Task { await model.initialLoad() }
@@ -226,6 +258,6 @@ actor Counter {
         _ = try await flight.value
         let joinedRequests = await counter.value
         precondition(joinedRequests == 6, "bypass must reuse the canceled caller's shared download")
-        FileHandle.standardOutput.write(Data("PASS: Discover cancellation, warm-tab reuse, refresh retention, page cap, page deduplication, failure retry, stale-filter rejection, per-type search errors; response coalescing, scoped invalidation, exact-URL bypass and reuse of canceled callers' downloads.\n".utf8))
+        FileHandle.standardOutput.write(Data("PASS: poster sizing, response eviction, Discover cancellation, warm-tab reuse, refresh retention, page cap, page deduplication, failure retry, stale-filter rejection, per-type search errors; response coalescing, scoped invalidation, exact-URL bypass and reuse of canceled callers' downloads.\n".utf8))
     }
 }

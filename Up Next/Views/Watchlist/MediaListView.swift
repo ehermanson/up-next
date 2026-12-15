@@ -709,7 +709,7 @@ private struct UpcomingCard: View {
     private var poster: some View {
         Group {
             if let url = item.media?.thumbnailURL {
-                CachedAsyncImage(url: url) { phase in
+                CachedAsyncImage(url: url, posterWidth: 60) { phase in
                     switch phase {
                     case .success(let image):
                         image.resizable().scaledToFill()

@@ -31,34 +31,16 @@ struct MediaCardView: View {
         return AirDateFormat.nextLabel(from: nextAirDate)
     }
 
-    /// `networks` in a stable display order. `networks` itself comes from an unordered Core Data
-    /// relationship, so every other derived property here reads from this instead of `networks`
-    /// directly — otherwise the logos would reshuffle on every render.
-    private var orderedNetworks: [Network] {
-        displayOrderedNetworks(networks, categories: providerCategories)
-    }
-
-    /// Streaming networks that match user's selected providers
-    private var selectedStreamingNetworks: [Network] {
-        orderedNetworks.filter { network in
+    private var providerLogos: some View {
+        let ordered = displayOrderedNetworks(networks, categories: providerCategories)
+        let visible = settings.hasSelectedProviders ? ordered.filter { network in
             let category = providerCategories[network.id]
-            let isStreaming = category == "stream" || category == "ads"
-            return isStreaming && settings.isSelected(network.id)
-        }
-    }
-
-    /// Count of additional networks (rent/buy + non-selected streaming)
-    private var additionalNetworkCount: Int {
-        orderedNetworks.count - selectedStreamingNetworks.count
-    }
-
-    /// Networks to display as logos (just selected streaming services)
-    private var visibleNetworks: [Network] {
-        // If no providers selected, show all networks normally
-        if !settings.hasSelectedProviders {
-            return orderedNetworks
-        }
-        return selectedStreamingNetworks
+            return (category == "stream" || category == "ads") && settings.isSelected(network.id)
+        } : ordered
+        return NetworkLogosView(
+            networks: visible, maxVisible: 4, logoSize: 28,
+            additionalCount: ordered.count - visible.count
+        )
     }
 
     private var posterSize: CGSize {
@@ -143,12 +125,7 @@ struct MediaCardView: View {
                         .lineLimit(1)
                 }
                 if !isCompact {
-                    NetworkLogosView(
-                        networks: visibleNetworks,
-                        maxVisible: 4,
-                        logoSize: 28,
-                        additionalCount: settings.hasSelectedProviders ? additionalNetworkCount : 0
-                    )
+                    providerLogos
 
                     if let progress = seasonProgress, progress.total > 0 {
                         SeasonProgressBar(watchedSeasons: progress.watchedSeasons, total: progress.total)
@@ -174,7 +151,7 @@ struct MediaCardView: View {
     private var poster: some View {
         Group {
             if let imageURL = imageURL {
-                CachedAsyncImage(url: imageURL) { phase in
+                CachedAsyncImage(url: imageURL, posterWidth: posterSize.width) { phase in
                     switch phase {
                     case .success(let image):
                         image.resizable().scaledToFill()

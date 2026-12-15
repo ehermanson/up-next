@@ -44,7 +44,7 @@ struct PosterMosaicView: View {
     }
 
     private func poster(_ url: URL?) -> some View {
-        CachedAsyncImage(url: url) { phase in
+        CachedAsyncImage(url: url, posterWidth: posterURLs.count == 1 ? size : cellSize) { phase in
             switch phase {
             case .success(let image):
                 image

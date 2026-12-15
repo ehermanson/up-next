@@ -17,30 +17,33 @@ struct CustomListDetailView: View {
     /// `matchedTransitionSource` and the sheet's `.navigationTransition` below.
     @Namespace private var detailNamespace
 
-    /// Collections keep their own watched state (`CustomListItem.watchedAt`) — nothing here reads
-    /// or writes the Movies / TV Shows tabs. Reads through `viewModel.visibleItems(in:)` rather than
-    /// `list.items` directly so a swiped-away row (mid Undo window) disappears immediately.
-    private var unwatchedItems: [CustomListItem] {
-        viewModel.visibleItems(in: list).filter { !$0.isWatched }.sorted { $0.addedAt < $1.addedAt }
-    }
+    /// One snapshot for the rows, mosaic, section counts and confirmation prompt.
+    /// The mosaic includes watched titles, in the same order as the Collections tab.
+    private struct Sections {
+        let unwatched: [CustomListItem]
+        let watched: [CustomListItem]
+        let posters: [URL?]
+        var total: Int { watched.count + unwatched.count }
 
-    private var watchedItems: [CustomListItem] {
-        viewModel.visibleItems(in: list).filter(\.isWatched).sorted {
-            ($0.watchedAt ?? .distantPast) > ($1.watchedAt ?? .distantPast)
+        init(_ visible: [CustomListItem]) {
+            let ordered = visible.sorted { $0.addedAt < $1.addedAt }
+            posters = ordered.prefix(4).map { $0.media?.thumbnailURL }
+            unwatched = ordered.filter { !$0.isWatched }
+            watched = visible.filter(\.isWatched).sorted {
+                ($0.watchedAt ?? .distantPast) > ($1.watchedAt ?? .distantPast)
+            }
         }
     }
 
     private var rowAnimation: Animation { CustomListViewModel.rowAnimation }
 
     var body: some View {
-        // Read once per body: `watchedItems` re-filters and re-sorts on every access, and the
-        // toolbar, the confirmation prompt and both layouts all need the same snapshot.
-        let watchedItems = watchedItems
+        let sections = Sections(viewModel.visibleItems(in: list))
         Group {
-            if viewModel.visibleItems(in: list).isEmpty {
+            if sections.total == 0 {
                 ScrollView {
                     VStack(spacing: 0) {
-                        header
+                        header(sections)
                             .padding(.horizontal, DesignTokens.Spacing.screenInset)
                         EmptyStateView(icon: "popcorn", title: "No Titles Yet") {
                             Button {
@@ -62,9 +65,9 @@ struct CustomListDetailView: View {
                 }
                 .background(AppBackground())
             } else if horizontalSizeClass == .regular {
-                gridLayout(watchedItems: watchedItems)
+                gridLayout(sections)
             } else {
-                listLayout(watchedItems: watchedItems)
+                listLayout(sections)
             }
         }
         .navigationTitle(list.name)
@@ -75,7 +78,7 @@ struct CustomListDetailView: View {
                     showingAddItems = true
                 }
             }
-            if !watchedItems.isEmpty {
+            if !sections.watched.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
                         Button("Mark All Unwatched", systemImage: "arrow.counterclockwise") {
@@ -88,7 +91,7 @@ struct CustomListDetailView: View {
             }
         }
         .confirmationDialog(
-            markAllUnwatchedPrompt(count: watchedItems.count),
+            markAllUnwatchedPrompt(count: sections.watched.count),
             isPresented: $isConfirmingMarkAllUnwatched,
             titleVisibility: .visible
         ) {
@@ -136,17 +139,11 @@ struct CustomListDetailView: View {
     /// Replaces the nav-bar title's subtitle: the same poster mosaic as the collection's row and a
     /// "N titles · M watched" caption. The name itself now lives in `.navigationTitle` — showing it
     /// here too would repeat it under the nav bar's inline title.
-    private var header: some View {
+    private func header(_ sections: Sections) -> some View {
         HStack(spacing: 14) {
-            PosterMosaicView(
-                posterURLs: viewModel.visibleItems(in: list)
-                    .sorted { $0.addedAt < $1.addedAt }
-                    .prefix(4)
-                    .map { $0.media?.thumbnailURL },
-                size: 56
-            )
+            PosterMosaicView(posterURLs: sections.posters, size: 56)
 
-            Text(itemSummary)
+            Text(itemSummary(sections))
                 .font(.subheadline)
                 .fontDesign(.rounded)
                 .foregroundStyle(.secondary)
@@ -158,11 +155,11 @@ struct CustomListDetailView: View {
         .padding(.bottom, 4)
     }
 
-    private var itemSummary: String {
-        let total = unwatchedItems.count + watchedItems.count
+    private func itemSummary(_ sections: Sections) -> String {
+        let total = sections.total
         guard total > 0 else { return "No titles yet" }
         let titlesPart = "\(total) title\(total == 1 ? "" : "s")"
-        let watchedCount = watchedItems.count
+        let watchedCount = sections.watched.count
         guard watchedCount > 0 else { return titlesPart }
         return "\(titlesPart) \u{00b7} \(watchedCount) watched"
     }
@@ -170,9 +167,9 @@ struct CustomListDetailView: View {
     // MARK: - Layouts
 
     /// The phone layout: one column of rows with swipe actions.
-    private func listLayout(watchedItems: [CustomListItem]) -> some View {
+    private func listLayout(_ sections: Sections) -> some View {
         List {
-            header
+            header(sections)
                 .listRowInsets(EdgeInsets(
                     top: 0, leading: DesignTokens.Spacing.screenInset,
                     bottom: 0, trailing: DesignTokens.Spacing.screenInset
@@ -180,14 +177,14 @@ struct CustomListDetailView: View {
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
 
-            ForEach(unwatchedItems, id: \.objectID) { item in
+            ForEach(sections.unwatched, id: \.objectID) { item in
                 row(for: item)
             }
 
-            if !watchedItems.isEmpty {
-                watchedHeader
+            if !sections.watched.isEmpty {
+                watchedHeader(count: sections.watched.count)
 
-                ForEach(watchedItems, id: \.objectID) { item in
+                ForEach(sections.watched, id: \.objectID) { item in
                     row(for: item)
                 }
             }
@@ -204,24 +201,24 @@ struct CustomListDetailView: View {
 
     /// Regular width spreads the same rows across a grid. There are no swipe actions outside a
     /// `List`, so the row's context menu is the mark-watched / remove affordance here.
-    private func gridLayout(watchedItems: [CustomListItem]) -> some View {
+    private func gridLayout(_ sections: Sections) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 24) {
                 VStack(alignment: .leading, spacing: 24) {
-                    header
+                    header(sections)
 
                     LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 12) {
-                        ForEach(unwatchedItems, id: \.objectID) { item in
+                        ForEach(sections.unwatched, id: \.objectID) { item in
                             row(for: item)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
 
-                    if !watchedItems.isEmpty {
-                        watchedHeader
+                    if !sections.watched.isEmpty {
+                        watchedHeader(count: sections.watched.count)
 
                         LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 12) {
-                            ForEach(watchedItems, id: \.objectID) { item in
+                            ForEach(sections.watched, id: \.objectID) { item in
                                 row(for: item)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
@@ -246,8 +243,8 @@ struct CustomListDetailView: View {
 
     // MARK: - Rows
 
-    private var watchedHeader: some View {
-        SectionHeader(title: "Watched", count: watchedItems.count, showsFilter: false)
+    private func watchedHeader(count: Int) -> some View {
+        SectionHeader(title: "Watched", count: count, showsFilter: false)
             .listRowInsets(EdgeInsets(
                 top: 12, leading: DesignTokens.Spacing.screenInset,
                 bottom: 4, trailing: DesignTokens.Spacing.screenInset
@@ -455,7 +452,7 @@ private struct CustomListItemDetailSheet: View {
         // Inside a collection, "+" on a similar / recommended title adds to *this* collection,
         // not to Up Next, and the checkmarks reflect this collection's membership.
         let collection: CustomList = list
-        let existingIDs: Set<String> = Set(listVM.visibleItems(in: collection).compactMap(\.mediaKey))
+        let existingIDs = listVM.mediaKeys(in: collection)
         let addTVShow: (TVShow) -> Void = { listVM.addItem(tvShow: $0, to: collection) }
         let addMovie: (Movie) -> Void = { listVM.addItem(movie: $0, to: collection) }
         let watchedBinding: Binding<Bool> = Binding(

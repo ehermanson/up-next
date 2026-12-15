@@ -122,10 +122,10 @@ struct ActivityView: View {
     /// Who an event belongs to, as a sentence subject. The CloudKit record's creator decides:
     /// `CKCurrentUserDefaultName` — or no record yet, i.e. written here and not exported — is
     /// "You". A store round-trip; callers resolve it once per row, off the first render.
-    static func actor(for event: ActivityEvent, persistence: PersistenceController) -> String {
-        guard let record = persistence.container.record(for: event.objectID),
-              let creator = record.creatorUserRecordID,
-              creator.recordName != CKCurrentUserDefaultName
+    static func actor(for event: ActivityEvent, persistence: PersistenceController) async -> String {
+        guard let author = await persistence.recordAuthor(for: event.objectID),
+              !Task.isCancelled, event.managedObjectContext != nil, !event.isDeleted,
+              author.name != CKCurrentUserDefaultName
         else { return "You" }
         // `otherPersonName` covers the share *and* the name remembered from the invitation; the
         // writer's own `actorName` is the last resort.
@@ -230,7 +230,9 @@ private struct ActivityRow: View {
         .accessibilityElement(children: .combine)
         .task(id: event.objectID, priority: .utility) {
             guard fixedActor == nil else { return }
-            actor = ActivityView.actor(for: event, persistence: .shared)
+            let name = await ActivityView.actor(for: event, persistence: .shared)
+            guard !Task.isCancelled else { return }
+            actor = name
         }
     }
 }

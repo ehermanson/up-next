@@ -23,6 +23,9 @@ struct Watch_ListApp: App {
     }
 
     init() {
+        #if DEBUG
+        Self.measureLaunchResponsiveness()
+        #endif
         Self.loadRocketSimConnect()
         do {
             try PersistenceController.shared.bootstrap()
@@ -32,6 +35,25 @@ struct Watch_ListApp: App {
             bootstrapError = error
         }
     }
+
+    #if DEBUG
+    /// A first frame can appear while input and poster delivery are still blocked. Sample
+    /// main-actor latency through the first sync callbacks as well as synchronous bootstrap.
+    private static func measureLaunchResponsiveness() {
+        let start = ContinuousClock.now
+        Task { @MainActor in
+            let first = start.duration(to: .now)
+            var worst = Duration.zero
+            while start.duration(to: .now) < .seconds(10) {
+                let due = ContinuousClock.now.advanced(by: .milliseconds(50))
+                try? await Task.sleep(until: due, clock: .continuous)
+                guard UIApplication.shared.applicationState != .background else { return }
+                worst = max(worst, due.duration(to: .now))
+            }
+            AppLog.app.notice("Launch: first main task after \(first.description, privacy: .public), worst subsequent delay \(worst.description, privacy: .public)")
+        }
+    }
+    #endif
 
     @AppStorage(AppAppearance.storageKey) private var appearance: AppAppearance = .dark
 

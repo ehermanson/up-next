@@ -23,7 +23,7 @@ struct CollectionSuggestionsView: View {
 
     private var items: [CustomListItem] { viewModel.visibleItems(in: list) }
     private var existingIDs: Set<String> {
-        Set(items.compactMap(\.mediaKey))
+        viewModel.mediaKeys(in: list)
     }
     private var requestID: String {
         // Keep the row stable while adding titles. Reopening or renaming refreshes it.

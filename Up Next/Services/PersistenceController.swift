@@ -731,6 +731,13 @@ final class PersistenceController {
         return shares[group.objectID]
     }
 
+    // Foreground and export callbacks can race CloudKit setup on launch. Keep their
+    // synchronous mirror reads off the main actor, including when there is no share.
+    @concurrent
+    private func localShare(for id: NSManagedObjectID) async -> CKShare? {
+        try? container.fetchShares(matching: [id])[id]
+    }
+
     /// Observable mirror of `existingShare()`. Refreshed on bootstrap, after every remote-change
     /// batch, after join/leave, and on demand via `refreshLiveShare()` (call that when a system
     /// sharing sheet closes, since those are presented outside SwiftUI). Views and toolbar
@@ -747,15 +754,14 @@ final class PersistenceController {
     /// owner's screen after the join was long done. Fetches the share from the server, adopts it
     /// for display and writes it back into the mirror. Cheap (one record); safe to call on appear.
     func refreshLiveShareFromServer() async {
-        guard isCloudKitEnabled, let local = existingShare() else {
-            refreshLiveShare()
-            return
-        }
+        guard isCloudKitEnabled, let root = group else { return }
+        let local = await localShare(for: root.objectID)
+        guard group === root else { return }
+        liveShare = local
+        guard let local else { return }
         let database = role == .participant ? Self.ckContainer.sharedCloudDatabase : Self.ckContainer.privateCloudDatabase
-        guard let fetched = try? await database.record(for: local.recordID) as? CKShare else {
-            refreshLiveShare()
-            return
-        }
+        guard let fetched = try? await database.record(for: local.recordID) as? CKShare,
+              group === root, liveShare?.recordID == local.recordID else { return }
         liveShare = fetched
         let store: NSPersistentStore = role == .participant ? sharedStore : privateStore
         do {
@@ -1356,27 +1362,28 @@ final class PersistenceController {
         UserDefaults.standard.set(identity.shortDisplayName ?? name, forKey: Self.rememberedOwnerShortNameKey)
     }
 
-    /// "Added by" attribution for the detail sheet, sourced entirely from the CloudKit record
-    /// mirror (`creatorUserRecordID` / `creationDate`) — no Core Data attribute backs this, so a
-    /// missing record just means nothing renders. Mirrors `RemoteActivityNotifier`'s
-    /// `CKCurrentUserDefaultName` convention: that value means "you". Returns nil when no share
-    /// is live (nothing to attribute) — matches an unshared owner, which is the "no change from
-    /// today" case.
-    func attribution(for object: NSManagedObject) -> (name: String, date: Date?)? {
-        let share = existingShare()
-        guard role == .participant || share != nil else { return nil }
-        guard let record = container.record(for: object.objectID),
-              let creator = record.creatorUserRecordID
-        else { return nil }
+    /// The local CloudKit mirror lookup can block during sync. Only the permanent ID
+    /// crosses queues. Activity and detail captions need two fields from the record.
+    @concurrent
+    func recordAuthor(for id: NSManagedObjectID) async -> (name: String, date: Date?)? {
+        guard !Task.isCancelled, !id.isTemporaryID, let record = container.record(for: id),
+              let creator = record.creatorUserRecordID else { return nil }
+        return (creator.recordName, record.creationDate)
+    }
 
-        if creator.recordName == CKCurrentUserDefaultName {
-            return ("you", record.creationDate)
+    func attribution(for object: NSManagedObject) async -> (name: String, date: Date?)? {
+        guard role == .participant || liveShare != nil,
+              let author = await recordAuthor(for: object.objectID),
+              !Task.isCancelled, object.managedObjectContext != nil, !object.isDeleted,
+              role == .participant || liveShare != nil else { return nil }
+
+        if author.name == CKCurrentUserDefaultName {
+            return ("you", author.date)
         }
-
-        let name = share?.participants
-            .first { $0.userIdentity.userRecordID?.recordName == creator.recordName }?
+        let name = liveShare?.participants
+            .first { $0.userIdentity.userRecordID?.recordName == author.name }?
             .shortDisplayName ?? (role == .participant ? otherPersonShortName : nil)
-        return (name ?? "someone else", record.creationDate)
+        return (name ?? "someone else", author.date)
     }
 
     /// Entry point for share links (both the running-app and cold-launch paths). Three outcomes:
@@ -1642,6 +1649,7 @@ final class PersistenceController {
     // MARK: - Stray adoption
 
     private var isAdoptingStrays = false
+    private var adoptionRequested = false
 
     /// Owner only. Moves every exported object that sits *outside* the live share's zone into it.
     /// Relating an object to the root isn't enough to put it in the share zone: a collection, its
@@ -1652,25 +1660,51 @@ final class PersistenceController {
     /// one API that does. Runs after each successful export (a new object only has a record, and
     /// so a zone, once it's been exported) and logs an "adopt" entry naming what moved.
     func adoptStraysIntoShare() async {
-        guard isCloudKitEnabled, role == .owner, !isAdoptingStrays, let share = existingShare() else { return }
-        let shareZone = share.recordID.zoneID
-        var strays: [NSManagedObject] = []
-        for entity in container.managedObjectModel.entities {
-            guard let name = entity.name, name != "WatchListGroup" else { continue }
-            let request = NSFetchRequest<NSManagedObject>(entityName: name)
-            request.affectedStores = [privateStore]
-            let objects = ((try? viewContext.fetch(request)) ?? []).filter {
-                // Detail-sheet wrappers are transient and belong to no share.
-                !($0 is ListItem && ($0 as! ListItem).list == nil)
-            }
-            let records = container.records(for: objects.map(\.objectID))
-            strays += objects.filter { object in
-                records[object.objectID].map { $0.recordID.zoneID != shareZone } ?? false
-            }
-        }
-        guard !strays.isEmpty else { return }
+        guard isCloudKitEnabled, role == .owner else { return }
+        // Exports can finish during a scan. Run one follow-up pass for the whole burst.
+        adoptionRequested = true
+        guard !isAdoptingStrays else { return }
         isAdoptingStrays = true
         defer { isAdoptingStrays = false }
+        while adoptionRequested {
+            adoptionRequested = false
+            await adoptExportedRows()
+        }
+    }
+
+    private func adoptExportedRows() async {
+        guard role == .owner, let root = group else { return }
+        let rootID = root.objectID
+        guard let original = await localShare(for: rootID), group === root else { return }
+        let shareZone = original.recordID.zoneID
+        // An export often finishes just as the list appears. Reading entire CKRecords and
+        // faulting every ListItem on the UI thread blocks both touches and poster delivery.
+        let ids = await container.performBackgroundTask { [container] context -> [NSManagedObjectID] in
+            guard let store = rootID.persistentStore else { return [] }
+            var result: [NSManagedObjectID] = []
+            for name in container.managedObjectModel.entitiesByName.keys where name != "WatchListGroup" {
+                let request = NSFetchRequest<NSManagedObjectID>(entityName: name)
+                request.resultType = .managedObjectIDResultType
+                request.affectedStores = [store]
+                if name == "ListItem" {
+                    request.predicate = NSPredicate(format: "list != nil")
+                }
+                guard let candidates = try? context.fetch(request) else { continue }
+                for (id, recordID) in container.recordIDs(for: candidates) where recordID.zoneID != shareZone {
+                    result.append(id)
+                }
+            }
+            return result
+        }
+        // A repair, deletion or change of household can land while the scan is running.
+        guard !ids.isEmpty, role == .owner, group === root,
+              let share = existingShare(), share.recordID == original.recordID else { return }
+        let strays = ids.compactMap { id -> NSManagedObject? in
+            guard let row = try? viewContext.existingObject(with: id), !row.isDeleted else { return nil }
+            if let item = row as? ListItem, item.list == nil { return nil }
+            return row
+        }
+        guard !strays.isEmpty else { return }
         let started = Date.now
         let types = Dictionary(grouping: strays, by: { $0.entity.name ?? "?" })
             .map { "\($0.value.count)× \($0.key)" }.sorted().joined(separator: ", ")
@@ -2007,7 +2041,7 @@ private final class RemoteChangeObserver {
             // referenced from inside the `Task` under the Swift 6 language mode.
             guard let self else { return }
             Task { @MainActor in
-                self.handleRemoteChange()
+                await self.handleRemoteChange()
             }
         }
         notificationTokens.append(token)
@@ -2019,13 +2053,29 @@ private final class RemoteChangeObserver {
         }
     }
 
-    private func handleRemoteChange() {
+    private var processingHistory = false
+    private var historyRequested = false
+
+    // Keep token reads, merges and advances ordered across suspension points. A notification
+    // during either store's fetch must trigger another pass, even if that fetch came back empty.
+    private func handleRemoteChange() async {
+        historyRequested = true
+        guard !processingHistory else { return }
+        processingHistory = true
+        defer { processingHistory = false }
+        while historyRequested {
+            historyRequested = false
+            await mergeRemoteChanges()
+        }
+    }
+
+    private func mergeRemoteChanges() async {
         var foreignTransactions: [NSPersistentHistoryTransaction] = []
 
         for store in [persistence.privateStore, persistence.sharedStore] {
             guard let store else { continue }
             do {
-                foreignTransactions += try processHistory(for: store)
+                foreignTransactions += try await processHistory(for: store)
             } catch {
                 AppLog.sync.error("failed to process history for \(store.identifier, privacy: .public): \(error)")
             }
@@ -2072,30 +2122,25 @@ private final class RemoteChangeObserver {
     /// (non-"app") transactions into the view context, and advances the stored token to the most
     /// recent transaction regardless of author. Returns the foreign transactions, with their
     /// changes, so they can be announced.
-    private func processHistory(for store: NSPersistentStore) throws -> [NSPersistentHistoryTransaction] {
-        let context = persistence.viewContext
+    private func processHistory(for store: NSPersistentStore) async throws -> [NSPersistentHistoryTransaction] {
         let lastToken = loadToken(for: store)
-
-        let historyRequest = NSPersistentHistoryChangeRequest.fetchHistory(after: lastToken)
-        historyRequest.affectedStores = [store]
-        historyRequest.resultType = .transactionsAndChanges
-
-        guard
-            let result = try context.execute(historyRequest) as? NSPersistentHistoryResult,
-            let allTransactions = result.result as? [NSPersistentHistoryTransaction],
-            !allTransactions.isEmpty
-        else {
-            return []
+        let author = PersistenceController.transactionAuthor
+        let (latest, foreignTransactions) = try await persistence.container.performBackgroundTask { context in
+            let request = NSPersistentHistoryChangeRequest.fetchHistory(after: lastToken)
+            request.affectedStores = [store]
+            request.resultType = .transactionsAndChanges
+            let result = try context.execute(request) as? NSPersistentHistoryResult
+            let transactions = result?.result as? [NSPersistentHistoryTransaction] ?? []
+            return (transactions.last?.token, transactions.filter { $0.author != author })
         }
-
-        let foreignTransactions = allTransactions.filter { $0.author != PersistenceController.transactionAuthor }
+        let context = persistence.viewContext
         for transaction in foreignTransactions {
             context.mergeChanges(fromContextDidSave: transaction.objectIDNotification())
         }
 
         // Advance the token to the most recent transaction regardless of author, so the next
         // fetch doesn't re-scan transactions we've already accounted for.
-        if let latestToken = allTransactions.last?.token {
+        if let latestToken = latest {
             storeToken(latestToken, for: store)
             pruneHistory(for: store)
         }
@@ -2112,12 +2157,18 @@ private final class RemoteChangeObserver {
     private func pruneHistory(for store: NSPersistentStore) {
         guard prunedStores.insert(store.identifier).inserted else { return }
         let cutoff = Calendar.current.date(byAdding: .day, value: -30, to: .now) ?? .now
-        let request = NSPersistentHistoryChangeRequest.deleteHistory(before: cutoff)
-        request.affectedStores = [store]
-        do {
-            try persistence.viewContext.execute(request)
-        } catch {
-            AppLog.sync.error("failed to prune history for \(store.identifier, privacy: .public): \(error)")
+        let identifier = store.identifier
+        persistence.container.performBackgroundTask { context in
+            guard let store = context.persistentStoreCoordinator?.persistentStores.first(where: {
+                $0.identifier == identifier
+            }) else { return }
+            let request = NSPersistentHistoryChangeRequest.deleteHistory(before: cutoff)
+            request.affectedStores = [store]
+            do {
+                try context.execute(request)
+            } catch {
+                AppLog.sync.error("failed to prune history for \(store.identifier, privacy: .public): \(error)")
+            }
         }
     }
 }

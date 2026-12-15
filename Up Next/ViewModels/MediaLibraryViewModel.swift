@@ -24,6 +24,11 @@ final class MediaLibraryViewModel {
     private(set) var existingTVShowIDs: Set<String> = []
     private(set) var existingMovieIDs: Set<String> = []
 
+    // Rebuilt with the membership sets so refresh results always address the current row,
+    // including after a delete, undo or remote reload while the request was in flight.
+    @ObservationIgnored private var tvByID: [String: ListItem] = [:]
+    @ObservationIgnored private var movieByID: [String: ListItem] = [:]
+
     private var persistence: PersistenceController?
     private var tvList: MediaList?
     private var movieList: MediaList?
@@ -95,7 +100,10 @@ final class MediaLibraryViewModel {
     private func scheduleLaunchRefresh() {
         guard needsFullRefresh else { return }
         refreshTask?.cancel()
-        refreshTask = Task {
+        refreshTask = Task(priority: .utility) {
+            // Give the first frame and visible artwork a head start on the whole-library pass.
+            // A pull or a household switch can supersede it even during this grace period.
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
             // Don't stamp the refresh when every fetch failed (e.g. an offline launch),
             // otherwise stale air dates are locked in for the whole refresh interval.
             if await refreshAllItems() {
@@ -155,6 +163,8 @@ final class MediaLibraryViewModel {
             availableMovieProviderCategories = []
             existingTVShowIDs = []
             existingMovieIDs = []
+            tvByID = [:]
+            movieByID = [:]
             isLoaded = false
             isRefreshing = false
             return
@@ -369,6 +379,15 @@ final class MediaLibraryViewModel {
         persistence.save()
     }
 
+    private static func indexByID(_ items: [ListItem]) -> [String: ListItem] {
+        var index: [String: ListItem] = [:]
+        index.reserveCapacity(items.count)
+        for item in items {
+            if let id = item.media?.id, index[id] == nil { index[id] = item }
+        }
+        return index
+    }
+
     /// Every derived array is compared before assigning: an `@Observable` property notifies on
     /// every write, equal or not, and this runs on each sheet dismiss and save — an unconditional
     /// reassign re-rendered both watchlist tabs every time.
@@ -382,7 +401,8 @@ final class MediaLibraryViewModel {
                 .sorted(by: Self.mostRecentlyWatchedFirst)
             let genres = Array(Set(unwatched.flatMap { $0.media?.genres ?? [] })).sorted()
             let categories = providerCategoryLabels(from: unwatched)
-            let ids = Set(tvShows.compactMap { $0.media?.id })
+            tvByID = Self.indexByID(tvShows)
+            let ids = Set(tvByID.keys)
             if unwatched != unwatchedTVShows { unwatchedTVShows = unwatched }
             if watching != watchingTVShows { watchingTVShows = watching }
             if watched != watchedTVShows { watchedTVShows = watched }
@@ -395,7 +415,8 @@ final class MediaLibraryViewModel {
                 .sorted(by: Self.mostRecentlyWatchedFirst)
             let genres = Array(Set(unwatched.flatMap { $0.media?.genres ?? [] })).sorted()
             let categories = providerCategoryLabels(from: unwatched)
-            let ids = Set(movies.compactMap { $0.media?.id })
+            movieByID = Self.indexByID(movies)
+            let ids = Set(movieByID.keys)
             if unwatched != unwatchedMovies { unwatchedMovies = unwatched }
             if watched != watchedMovies { watchedMovies = watched }
             if genres != availableMovieGenres { availableMovieGenres = genres }
@@ -479,17 +500,19 @@ final class MediaLibraryViewModel {
         let tvRequest = NSFetchRequest<ListItem>(entityName: "ListItem")
         tvRequest.predicate = NSPredicate(format: "tvShow != nil AND list != nil")
         tvRequest.sortDescriptors = sortDescriptors
-        // Prefetch for the initial cold read. Remote-change reloads reuse the context's rows
-        // without repeatedly prefetching the graph during a streaming CloudKit import.
+        // Sectioning uses title fields. Only the services filter also needs every provider
+        // relationship up front. Otherwise let visible rows load their own logos.
         if prefetchRelationships {
-            tvRequest.relationshipKeyPathsForPrefetching = ["tvShow", "tvShow.networkSet"]
+            tvRequest.relationshipKeyPathsForPrefetching = UserDefaults.standard.bool(forKey: StorageKey.tvOnlyMyServices)
+                ? ["tvShow", "tvShow.networkSet"] : ["tvShow"]
         }
 
         let movieRequest = NSFetchRequest<ListItem>(entityName: "ListItem")
         movieRequest.predicate = NSPredicate(format: "movie != nil AND list != nil")
         movieRequest.sortDescriptors = sortDescriptors
         if prefetchRelationships {
-            movieRequest.relationshipKeyPathsForPrefetching = ["movie", "movie.networkSet"]
+            movieRequest.relationshipKeyPathsForPrefetching = UserDefaults.standard.bool(forKey: StorageKey.movieOnlyMyServices)
+                ? ["movie", "movie.networkSet"] : ["movie"]
         }
 
         return (persistence.fetch(tvRequest), persistence.fetch(movieRequest))
@@ -543,6 +566,7 @@ final class MediaLibraryViewModel {
         // Fetch TV details in batches, returning Codable results. Bail between batches if this run
         // was superseded (pull-to-refresh cancels the launch refresh) so two runs don't interleave.
         for batch in stride(from: 0, to: tvInputs.count, by: maxConcurrent) {
+            if !bypassCache { await Task.yield() }
             guard !Task.isCancelled else { return false }
             let slice = tvInputs[batch..<min(batch + maxConcurrent, tvInputs.count)]
             let results = await withTaskGroup(of: (Int, Bool, TMDBTVShowDetail?).self) { group in
@@ -574,9 +598,8 @@ final class MediaLibraryViewModel {
                 // The map above suspends; a join/leave purge or a committed delete can land in
                 // that gap, so re-check the row is still live before writing to it.
                 if inLibrary {
-                    guard let listItem = tvShows.first(where: { $0.tvShow?.id == String(id) }),
-                          let tvShow = listItem.tvShow,
-                          Self.isLive(listItem), Self.isLive(tvShow) else { continue }
+                    guard let listItem = tvByID[String(id)], Self.isLive(listItem),
+                          let tvShow = listItem.tvShow, Self.isLive(tvShow) else { continue }
                     tvShow.update(from: mapped)
                     // Re-derive for every refreshed show, not just ones that gained a season:
                     // an announced season becoming watchable changes nothing about the count.
@@ -592,6 +615,7 @@ final class MediaLibraryViewModel {
 
         // Fetch movie details in batches
         for batch in stride(from: 0, to: movieInputs.count, by: maxConcurrent) {
+            if !bypassCache { await Task.yield() }
             guard !Task.isCancelled else { return false }
             let slice = movieInputs[batch..<min(batch + maxConcurrent, movieInputs.count)]
             let results = await withTaskGroup(of: (Int, Bool, TMDBMovieDetail?).self) { group in
@@ -610,14 +634,17 @@ final class MediaLibraryViewModel {
                 guard !Task.isCancelled else { return false }
                 guard let detail else { continue }
                 successfulFetches += 1
-                let row = inLibrary
-                    ? movies.first(where: { $0.movie?.id == String(id) })?.movie
-                    : existingMovie(id: String(id), in: context)
-                guard let movie = row else { continue }
                 let providers = detail.watchProviders?.results?[service.currentRegion]
                 let mapped = await service.mapToMovie(detail, providers: providers)
                 guard !Task.isCancelled else { return false }
-                guard Self.isLive(movie) else { continue }
+                let movie: Movie?
+                if inLibrary {
+                    guard let item = movieByID[String(id)], Self.isLive(item) else { continue }
+                    movie = item.movie
+                } else {
+                    movie = existingMovie(id: String(id), in: context)
+                }
+                guard let movie, Self.isLive(movie) else { continue }
                 movie.update(from: mapped)
             }
         }

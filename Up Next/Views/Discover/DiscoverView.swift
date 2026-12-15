@@ -278,7 +278,7 @@ struct DiscoverView: View {
         return VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 Button { openDetail(for: item, sourceID: sourceID) } label: {
-                    CachedAsyncImage(url: service.imageURL(path: item.posterPath)) { phase in
+                    CachedAsyncImage(url: service.imageURL(path: item.posterPath), posterWidth: posterCardSize.width) { phase in
                         switch phase {
                         case .success(let image):
                             image

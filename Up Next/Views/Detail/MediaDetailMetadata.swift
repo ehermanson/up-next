@@ -302,11 +302,11 @@ struct AddedByCaption: View {
                     .foregroundStyle(.secondary)
             }
         }
-        // `attribution(for:)` is a main-actor CloudKit record read, so it only runs for a real
-        // library row and at utility priority — the sheet's first render never waits on it.
         .task(id: listItem.objectID, priority: .utility) {
             guard listItem.list != nil else { return }
-            attribution = PersistenceController.shared.attribution(for: listItem)
+            let caption = await PersistenceController.shared.attribution(for: listItem)
+            guard !Task.isCancelled else { return }
+            attribution = caption
         }
     }
 

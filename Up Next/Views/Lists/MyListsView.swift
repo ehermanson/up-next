@@ -204,19 +204,12 @@ private struct MyListsRow: View {
     var mosaicSize: CGFloat = 64
     let action: () -> Void
 
-    /// First four items, ordered like the detail view's unwatched section (oldest add first).
-    /// Touching `viewModel.changeToken` (bumped on every mutation) is what makes this recompute
-    /// when a sibling row's `CustomListItem` is added/removed — see CLAUDE.md's Collections UI note.
-    private var mosaicItems: [CustomListItem] {
-        viewModel.visibleItems(in: list).sorted { $0.addedAt < $1.addedAt }.prefix(4).map { $0 }
-    }
-
-    /// `visibleItems(in:)`, not `list.items?.count`, so a pending swipe-delete (Undo window)
-    /// disappears from the count immediately instead of lagging behind the mosaic/detail view.
-    private var itemCount: Int { viewModel.visibleItems(in: list).count }
-
     var body: some View {
-        Button(action: action) {
+        // Both the mosaic and count exclude a pending swipe-delete until Undo.
+        let items = viewModel.visibleItems(in: list)
+        let itemCount = items.count
+        let mosaicItems = items.sorted { $0.addedAt < $1.addedAt }.prefix(4)
+        return Button(action: action) {
             HStack(spacing: 14) {
                 PosterMosaicView(posterURLs: mosaicItems.map { $0.media?.thumbnailURL }, size: mosaicSize)
 
