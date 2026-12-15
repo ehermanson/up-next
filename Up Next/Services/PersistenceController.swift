@@ -14,6 +14,13 @@ import OSLog
 final class PersistenceController {
     static let shared = PersistenceController()
 
+    /// One startup per process, even when a share link and a window arrive together.
+    /// The scene delegate must know our role before deciding what the link means.
+    static let startup = Task { @MainActor in
+        await shared.openStores()
+        try shared.bootstrap()
+    }
+
     // `nonisolated` so `LibraryShareItem`'s `CKShareTransferRepresentation` exporter
     // (`Views/Settings/SharingSettingsView.swift`), which the system share sheet may invoke off
     // the main actor, can read it without hopping actors.
@@ -45,6 +52,8 @@ final class PersistenceController {
     // makes that safe: `bootstrap()` throws `PersistenceError.storeUnavailable` before touching
     // either store when `storeLoadError` is set, and `Watch_ListApp` then renders a failure screen
     // instead of `ContentView`, so nothing that dereferences a store is ever constructed.
+    private let privateStoreURL: URL
+    private let sharedStoreURL: URL
     private(set) var privateStore: NSPersistentStore!
     private(set) var sharedStore: NSPersistentStore!
 
@@ -122,9 +131,8 @@ final class PersistenceController {
 
         // Screenshot runs use in-memory stores. They need *distinct* URLs — the coordinator keys
         // stores by URL, so two `/dev/null` stores would collide.
-        let privateDescription = NSPersistentStoreDescription(
-            url: screenshotMode ? URL(string: "memory://private")! : supportDirectory.appendingPathComponent("private.sqlite")
-        )
+        privateStoreURL = screenshotMode ? URL(string: "memory://private")! : supportDirectory.appendingPathComponent("private.sqlite")
+        let privateDescription = NSPersistentStoreDescription(url: privateStoreURL)
         if screenshotMode { privateDescription.type = NSInMemoryStoreType }
         privateDescription.setOption(true as NSNumber, forKey: NSPersistentHistoryTrackingKey)
         privateDescription.setOption(true as NSNumber, forKey: NSPersistentStoreRemoteChangeNotificationPostOptionKey)
@@ -135,9 +143,8 @@ final class PersistenceController {
             privateDescription.cloudKitContainerOptions?.databaseScope = .private
         }
 
-        let sharedDescription = NSPersistentStoreDescription(
-            url: screenshotMode ? URL(string: "memory://shared")! : supportDirectory.appendingPathComponent("shared.sqlite")
-        )
+        sharedStoreURL = screenshotMode ? URL(string: "memory://shared")! : supportDirectory.appendingPathComponent("shared.sqlite")
+        let sharedDescription = NSPersistentStoreDescription(url: sharedStoreURL)
         if screenshotMode { sharedDescription.type = NSInMemoryStoreType }
         sharedDescription.setOption(true as NSNumber, forKey: NSPersistentHistoryTrackingKey)
         sharedDescription.setOption(true as NSNumber, forKey: NSPersistentStoreRemoteChangeNotificationPostOptionKey)
@@ -151,14 +158,15 @@ final class PersistenceController {
 
         container.persistentStoreDescriptions = [privateDescription, sharedDescription]
 
-        let loadError = Self.loadStores(container: container)
-
         self.container = container
         self.isCloudKitEnabled = cloudKitEnabled
+    }
 
+    private func openStores() async {
+        let loadError = await Self.loadStores(container: container, logger: AppLog.persistence)
         let coordinator = container.persistentStoreCoordinator
-        self.privateStore = coordinator.persistentStore(for: privateDescription.url!)
-        self.sharedStore = coordinator.persistentStore(for: sharedDescription.url!)
+        self.privateStore = coordinator.persistentStore(for: privateStoreURL)
+        self.sharedStore = coordinator.persistentStore(for: sharedStoreURL)
         if privateStore == nil || sharedStore == nil {
             self.storeLoadError = loadError ?? PersistenceError.storeUnavailable(nil)
         }
@@ -170,11 +178,11 @@ final class PersistenceController {
         viewContext.name = "viewContext"
     }
 
-    /// Loads both persistent stores synchronously. If a CloudKit-backed load fails, retries once
-    /// per description with CloudKit options removed (local-only fallback) — mirrors the spirit
-    /// of the previous `Watch_ListApp` SwiftData fallback. Returns the last error still standing
-    /// after the fallback, so `init` can record it instead of leaving a store silently missing.
-    private static func loadStores(container: NSPersistentCloudKitContainer) -> Error? {
+    /// SQLite setup, migration and CloudKit startup can all block inside the call
+    /// itself. Keep those calls off the UI thread and suspend for any async callbacks.
+    /// A failed CloudKit store still gets exactly one local-only retry.
+    @concurrent
+    private static func loadStores(container: NSPersistentCloudKitContainer, logger: Logger) async -> Error? {
         // `loadPersistentStores` invokes its completion once per description in
         // `persistentStoreDescriptions` — potentially concurrently, on background queues — so
         // mutations to `pendingRetries` are serialized with a lock rather than called in a loop
@@ -191,7 +199,7 @@ final class PersistenceController {
         }
         container.loadPersistentStores { loadedDescription, error in
             if let error, let url = loadedDescription.url {
-                AppLog.persistence.error("failed to load store at \(url.lastPathComponent, privacy: .public): \(error)")
+                logger.error("failed to load store at \(url.lastPathComponent, privacy: .public): \(error)")
                 lock.lock()
                 failures[url] = error
                 if loadedDescription.cloudKitContainerOptions != nil {
@@ -201,17 +209,19 @@ final class PersistenceController {
             }
             group.leave()
         }
-        group.wait()
+        await withCheckedContinuation { continuation in
+            group.notify(queue: .global()) { continuation.resume() }
+        }
 
         for description in pendingRetries {
             guard let url = description.url else { continue }
-            AppLog.persistence.notice("retrying \(url.lastPathComponent, privacy: .public) as local-only (CloudKit disabled)")
+            logger.notice("retrying \(url.lastPathComponent, privacy: .public) as local-only (CloudKit disabled)")
             description.cloudKitContainerOptions = nil
             group.enter()
             container.persistentStoreCoordinator.addPersistentStore(with: description) { _, error in
                 lock.lock()
                 if let error {
-                    AppLog.persistence.error("local-only fallback also failed for \(url.lastPathComponent, privacy: .public): \(error)")
+                    logger.error("local-only fallback also failed for \(url.lastPathComponent, privacy: .public): \(error)")
                     failures[url] = error
                 } else {
                     failures[url] = nil
@@ -219,7 +229,9 @@ final class PersistenceController {
                 lock.unlock()
                 group.leave()
             }
-            group.wait()
+            await withCheckedContinuation { continuation in
+                group.notify(queue: .global()) { continuation.resume() }
+            }
         }
         return failures.values.first
     }
@@ -245,7 +257,7 @@ final class PersistenceController {
     /// model configures. The 1.x SwiftData store (`Watch_List*` in Application Support) is left
     /// untouched on purpose: it's a few MB, this stack never opens it, and leaving it means putting
     /// a 1.x build back on the device restores that data instantly and offline.
-    func bootstrap() throws {
+    private func bootstrap() throws {
         // Nothing below this line may run with a missing store: `applyRoleRule` fetches with
         // `affectedStores` and `activeStore` force-unwraps. Throwing here is what makes the
         // implicitly-unwrapped `privateStore`/`sharedStore` safe everywhere else.

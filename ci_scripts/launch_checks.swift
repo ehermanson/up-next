@@ -2,6 +2,7 @@
 // The OS file cache stays warm. No SwiftUI, network, CloudKit or real library data.
 import CoreData
 import Foundation
+import OSLog
 
 @objc(ListItem) final class ListItem: NSManagedObject {
     @NSManaged var tvShow: TVShow?
@@ -109,3 +110,21 @@ for baseline in [true, false] {
           baseline ? "all providers, linear search" : "visible providers, ID index",
           runs.map(\.read).sorted()[3], runs.map(\.match).sorted()[3])
 }
+
+// Opening a second window or accepting a share can happen immediately after launch.
+// Both stores must be usable as soon as the loader returns, regardless of callback order.
+for asynchronous in [false, true] {
+    let container = NSPersistentCloudKitContainer(name: "Startup", managedObjectModel: model)
+    let urls = ["private", "shared"].map { base.appendingPathComponent("\($0)-\(asynchronous).sqlite") }
+    container.persistentStoreDescriptions = urls.map { url in
+        let description = NSPersistentStoreDescription(url: url)
+        description.shouldAddStoreAsynchronously = asynchronous
+        return description
+    }
+    let error = await StoreLoader.loadStores(container: container, logger: Logger())
+    precondition(error == nil, String(describing: error))
+    for url in urls {
+        precondition(container.persistentStoreCoordinator.persistentStore(for: url) != nil)
+    }
+}
+NSLog("Both startup stores ready with synchronous and asynchronous callbacks")

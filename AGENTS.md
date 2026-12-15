@@ -33,7 +33,7 @@ MVVM. Three `@Observable` view models own logic; views are thin. `TMDBService` a
 ```
 Up Next/
 ├── App/
-│   ├── Watch_ListApp.swift        @main; bootstraps PersistenceController; applies appearance
+│   ├── Watch_ListApp.swift        @main; LaunchRoot covers store opening and first layout; applies appearance
 │   ├── AppDelegate.swift          App/Scene delegates (CloudKit share links); LightModeControlAppearance
 │   ├── ContentView.swift          Tabs; owns Settings sheet, onboarding sheet, legacy-import offer, all sharing alerts
 │   └── ScreenshotMode.swift       DEBUG --screenshots demo seed
@@ -88,6 +88,7 @@ Things you can't derive from reading one file. Each points at the code that expl
 
 ### Core Data / CloudKit
 - **Every model change is a new version.** Never edit a shipped `.xcdatamodel`. `.xccurrentversion` must point at the current version and a new version's name must sort alphabetically after it (Xcode rewrites the pointer to the alphabetically-last name). All attributes optional/defaulted, all relationships optional with inverses. Collection/optional-number attributes carry a `Raw`/`Number` suffix in the model; Swift exposes clean names as computed properties.
+- Windows and incoming share links await the same `PersistenceController.startup` task before using the stores. `bootstrap()` can run again after leaving a share and must never reopen stores.
 - Nothing ever deletes or recreates a store. A store that won't open sets `storeLoadError` and the app shows a failure screen.
 - **Relate before save**: a new object must be related into the graph in the same save it's created (Core Data picks the CloudKit zone from relationships). Pass relationship targets into inits (`ListItem`, `CustomListItem`, `CustomList`, `MediaList` join the context *and store* of what they're given — `inferredContext` / `assignToStore` in `MediaItem.swift`). Never set a relationship to a stored object on a context-less object.
 - `TMDBService.mapToMovie/mapToTVShow` return context-less value objects; they become persistent only via `canonicalMovieRow/canonicalTVShowRow` or `update(from:)`. **One media row per TMDB id** — always go through the canonical lookup.

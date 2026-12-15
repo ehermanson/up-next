@@ -5,13 +5,6 @@ import SwiftUI
 struct Watch_ListApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
-    /// Non-nil when the Core Data stack couldn't be opened. There is nothing the app can usefully
-    /// do in that state — and nothing it should do automatically, since deleting or recreating a
-    /// store would throw away local edits that haven't synced — so it says so and stops.
-    private let bootstrapError: Error?
-
-    // `static` because `init` calls it before `bootstrapError` is assigned, and an instance method
-    // can't run on a partly-initialized value.
     private static func loadRocketSimConnect() {
         #if DEBUG
         guard (Bundle(path: "/Applications/RocketSim.app/Contents/Frameworks/RocketSimConnectLinker.nocache.framework")?.load() == true) else {
@@ -27,13 +20,6 @@ struct Watch_ListApp: App {
         Self.measureLaunchResponsiveness()
         #endif
         Self.loadRocketSimConnect()
-        do {
-            try PersistenceController.shared.bootstrap()
-            bootstrapError = nil
-        } catch {
-            AppLog.persistence.error("bootstrap failed: \(error)")
-            bootstrapError = error
-        }
     }
 
     #if DEBUG
@@ -61,18 +47,54 @@ struct Watch_ListApp: App {
 
     var body: some Scene {
         WindowGroup {
-            Group {
-                if bootstrapError == nil {
-                    ContentView()
-                        .environment(toastState)
-                        .environment(\.managedObjectContext, PersistenceController.shared.viewContext)
-                } else {
-                    storeFailurePlaceholder
+            LaunchRoot()
+                .environment(toastState)
+                .preferredColorScheme(appearance.colorScheme)
+        }
+    }
+}
+
+/// Render a real loading state before opening the stores. Mount the tabs underneath
+/// it so their first layout and visible-row faults happen before controls appear.
+/// This state belongs to the window and never resets on foreground or a sync reload.
+struct LaunchRoot: View {
+    private enum Phase { case opening, configuring, rendering, ready, failed }
+    @State private var phase = Phase.opening
+
+    var body: some View {
+        ZStack {
+            if phase == .failed {
+                storeFailurePlaceholder
+            } else {
+                if phase != .opening {
+                    ContentView {
+                        if phase == .configuring { phase = .rendering }
+                    }
+                    .environment(\.managedObjectContext, PersistenceController.shared.viewContext)
+                    .allowsHitTesting(phase == .ready)
+                    .accessibilityHidden(phase != .ready)
+                }
+
+                if phase != .ready {
+                    LaunchArtwork()
+                        .transition(.identity)
+                }
+
+                if phase == .rendering {
+                    FirstLayoutObserver { phase = .ready }
+                        .frame(width: 0, height: 0)
                 }
             }
-            .preferredColorScheme(appearance.colorScheme)
-            // Default font design app-wide; .fontDesign(.rounded) is opted into
-            // per-component for chips, badges, counts and small metadata captions.
+        }
+        .task {
+            guard phase == .opening else { return }
+            do {
+                try await PersistenceController.startup.value
+                if phase == .opening { phase = .configuring }
+            } catch {
+                AppLog.persistence.error("bootstrap failed: \(error)")
+                phase = .failed
+            }
         }
     }
 
@@ -83,5 +105,111 @@ struct Watch_ListApp: App {
             subtitle: "Restart the app. If this keeps happening, reinstall Up Next — your data is safe in iCloud."
         )
         .background(AppBackground())
+    }
+}
+
+private struct LaunchArtwork: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var trailing = false
+
+    var body: some View {
+        ZStack {
+            AppBackground()
+            RadialGradient(
+                colors: [Color.purple.opacity(scheme == .dark ? 0.25 : 0.11), .clear],
+                center: .center, startRadius: 0, endRadius: 190
+            )
+
+            // Keep the mark at its system launch position. The 200 pt asset
+            // has transparent margins around the 100 pt play symbol.
+            Image("LaunchIcon")
+            VStack(spacing: 20) {
+                Text("Up Next")
+                    .font(.system(size: 32, weight: .bold))
+                    .tracking(-1)
+                    .foregroundStyle(scheme == .dark ? Color.white : Color(red: 0.11, green: 0.07, blue: 0.21))
+                loadingTrack
+            }
+            .offset(y: 92)
+        }
+        .ignoresSafeArea()
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Opening your watchlist…")
+    }
+
+    private var loadingTrack: some View {
+        Capsule()
+            .fill(.primary.opacity(0.10))
+            .frame(width: 80, height: 3)
+            .overlay {
+                Capsule()
+                    .fill(LinearGradient(
+                        colors: [Color(red: 1, green: 0.35, blue: 0.74), Color(red: 0.55, green: 0.36, blue: 1)],
+                        startPoint: .leading, endPoint: .trailing
+                    ))
+                    .frame(width: 32)
+                    .offset(x: reduceMotion ? 0 : (trailing ? 24 : -24))
+                    .animation(
+                        reduceMotion ? nil : .easeInOut(duration: 0.85).repeatForever(autoreverses: true),
+                        value: trailing
+                    )
+                    .onChange(of: reduceMotion, initial: true) { _, reduced in
+                        trailing = !reduced
+                    }
+            }
+    }
+}
+
+/// SwiftUI's task and onAppear both run before the list has finished laying out.
+/// Wait for the main run loop to deliver successive frames after configuration.
+/// If a frame stalls, give it another turn, with a bound for slow displays.
+private struct FirstLayoutObserver: UIViewRepresentable {
+    let ready: () -> Void
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        context.coordinator.start()
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(ready: ready) }
+
+    static func dismantleUIView(_ view: UIView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        private let ready: () -> Void
+        private var link: CADisplayLink?
+        private var previous: CFTimeInterval?
+        private var frames = 0
+
+        init(ready: @escaping () -> Void) { self.ready = ready }
+
+        func start() {
+            let link = CADisplayLink(target: self, selector: #selector(frame))
+            self.link = link
+            link.add(to: .main, forMode: .common)
+        }
+
+        func stop() {
+            link?.invalidate()
+            link = nil
+        }
+
+        @objc private func frame() {
+            let now = CACurrentMediaTime()
+            frames += 1
+            defer { previous = now }
+            guard let previous, now - previous < 0.05 || frames >= 5 else { return }
+            stop()
+            ready()
+        }
     }
 }

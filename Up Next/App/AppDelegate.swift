@@ -77,6 +77,7 @@ final class SceneDelegate: NSObject, UIWindowSceneDelegate {
 
     private func accept(_ metadata: CKShare.Metadata) {
         Task { @MainActor in
+            guard case .success = await PersistenceController.startup.result else { return }
             PersistenceController.shared.receiveShareInvitation(metadata)
         }
     }

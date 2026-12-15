@@ -28,6 +28,15 @@ current="$(plutil -extract _XCCurrentVersionName raw "$models/.xccurrentversion"
 xcrun momc "$models/$current" "$checks_dir/Model.mom"
 sed -n '/private static func indexByID(/,/^    }/p' "$repo_root/Up Next/ViewModels/MediaLibraryViewModel.swift" \
     | sed 's/private static func/func/' > "$checks_dir/Index.swift"
+# Exercise the app's two-store open path with both synchronous and asynchronous completions.
+{
+    echo 'import CoreData'
+    echo 'import OSLog'
+    echo 'enum StoreLoader {'
+    sed -n '/^    @concurrent$/N; /@concurrent\n    private static func loadStores(/,/^    }/p' \
+        "$repo_root/Up Next/Services/PersistenceController.swift" | sed 's/private static func loadStores/static func loadStores/'
+    echo '}'
+} > "$checks_dir/StoreLoader.swift"
 cp "$repo_root/ci_scripts/launch_checks.swift" "$checks_dir/main.swift"
-xcrun swiftc -O "$checks_dir/main.swift" "$checks_dir/Index.swift" -o "$checks_dir/launch"
+xcrun swiftc -O "$checks_dir/main.swift" "$checks_dir/Index.swift" "$checks_dir/StoreLoader.swift" -o "$checks_dir/launch"
 "$checks_dir/launch" "$checks_dir"

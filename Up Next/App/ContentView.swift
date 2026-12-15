@@ -2,6 +2,8 @@ import CloudKit
 import SwiftUI
 
 struct ContentView: View {
+    let onConfigured: () -> Void
+
     private enum MediaTab: Hashable {
         case tvShows
         case movies
@@ -91,6 +93,7 @@ struct ContentView: View {
             }
             await viewModel.configure()
             customListViewModel.configure()
+            onConfigured()
             presentLegacyImportIfNeeded()
             #if DEBUG
             if ScreenshotMode.isEnabled {
@@ -112,10 +115,10 @@ struct ContentView: View {
             // stale. A full refresh re-fetches details — and therefore providers — for all of them.
             Task { await viewModel.refreshNow() }
         }
-        .onChange(of: scenePhase) { _, newPhase in
+        .onChange(of: scenePhase, initial: true) { oldPhase, newPhase in
             // A swipe-delete is only committed after the undo window; flush it before the app can
             // be terminated in the background, otherwise the item resurrects on relaunch.
-            if newPhase == .background {
+            if newPhase == .background, oldPhase != newPhase {
                 viewModel.commitPendingDeletion()
                 customListViewModel.commitPendingRemoval()
                 // Detail-sheet edits (rating, notes, seasons) are only saved when the sheet closes
@@ -429,6 +432,6 @@ struct ContentView: View {
 }
 
 #Preview {
-    ContentView()
+    LaunchRoot()
         .environment(ToastState())
 }
