@@ -54,12 +54,15 @@ struct Watch_ListApp: App {
     }
 }
 
-/// Render a real loading state before opening the stores. Mount the tabs underneath
-/// it so their first layout and visible-row faults happen before controls appear.
+/// Start with the page background and mount the tabs underneath it so their first
+/// layout and visible-row faults happen before controls appear. Only a slow start
+/// needs the branded progress indicator. The watchlist never waits for the artwork.
 /// This state belongs to the window and never resets on foreground or a sync reload.
 struct LaunchRoot: View {
     private enum Phase { case opening, configuring, rendering, ready, failed }
     @State private var phase = Phase.opening
+    @State private var showArtwork = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
@@ -76,8 +79,24 @@ struct LaunchRoot: View {
                 }
 
                 if phase != .ready {
-                    LaunchArtwork()
+                    DesignTokens.Colors.backgroundBase
+                        .ignoresSafeArea()
+                        .overlay {
+                            if showArtwork {
+                                LaunchArtwork()
+                                    .transition(.opacity)
+                            }
+                        }
                         .transition(.identity)
+                        .task {
+                            // This task dies with the cover. Check the live phase as well:
+                            // a busy main thread may resume it after configuration finished.
+                            try? await Task.sleep(for: .milliseconds(500))
+                            guard !Task.isCancelled, phase == .opening || phase == .configuring else { return }
+                            withAnimation(reduceMotion ? nil : .easeIn(duration: 0.2)) {
+                                showArtwork = true
+                            }
+                        }
                 }
 
                 if phase == .rendering {
@@ -121,8 +140,7 @@ private struct LaunchArtwork: View {
                 center: .center, startRadius: 0, endRadius: 190
             )
 
-            // Keep the mark at its system launch position. The 200 pt asset
-            // has transparent margins around the 100 pt play symbol.
+            // The 200 pt asset has transparent margins around the 100 pt play symbol.
             Image("LaunchIcon")
             VStack(spacing: 20) {
                 Text("Up Next")
